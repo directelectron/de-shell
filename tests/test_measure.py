@@ -308,3 +308,66 @@ class TestOnAFigure:
         view.set_calibration(result.scale, result.unit)
         ring = view.measure_ring(center=result.center, radius=peak)
         assert label_of(view, ring)[0] == "r 2.50 nm⁻¹"
+
+
+class TestPointerEventsAndAxes:
+    """The calibration feeds anyplotlib's axes; clicks must still arrive in pixels."""
+
+    @staticmethod
+    def _click(view, *, column, row):
+        """Fire a pointer_down as the renderer would: data coordinates read
+        from the panel's axes, image pixels beside them."""
+        from anyplotlib.callbacks import Event
+
+        state = view._plot2d._state
+
+        def along(axis, index, count):
+            # figure_esm.js `_imgToAxisVal2d`, for an imshow panel.
+            last = len(axis) - 1
+            position = index * last / (count - 1) if count > 1 else 0.0
+            low = max(0, min(last - 1, int(position)))
+            return axis[low] + (position - low) * (axis[low + 1] - axis[low])
+
+        view._plot2d.callbacks.fire(Event(
+            "pointer_down", img_x=float(column), img_y=float(row),
+            xdata=along(state["x_axis"], column, state["image_width"]),
+            ydata=along(state["y_axis"], row, state["image_height"])))
+
+    def test_a_click_on_a_calibrated_pane_reports_pixels(self):
+        view = FigureView(0, title="t")
+        view.open((64, 128))
+        heard = []
+        view.on_event("pointer_down")(heard.append)
+        view.set_calibration(0.5, "nm")
+        self._click(view, column=100, row=20)
+        event = heard[0]
+        assert (event.xdata, event.ydata) == (100.0, 20.0)
+        assert (event.calibrated_x, event.calibrated_y) == pytest.approx((50.0, 10.0))
+
+    def test_a_click_after_a_new_shape_reports_the_new_frame_pixels(self):
+        # anyplotlib keeps the old frame's axes across a new shape: a pane
+        # opened 128 wide and shown 512 wide read column 400 as 99.4.
+        view = FigureView(0, title="t")
+        view.open((64, 128))
+        view.show(np.zeros((512, 512), np.float32))
+        heard = []
+        view.on_event("pointer_down")(heard.append)
+        self._click(view, column=400, row=300)
+        assert heard[0].calibrated_x == pytest.approx(400.0)
+        assert len(view._plot2d._state["x_axis"]) == 512
+
+    def test_a_calibration_reaches_the_renderer_in_one_push_without_gutters(self, monkeypatch):
+        view = FigureView(0, title="t")
+        view.open((64, 128))
+        figure = view._fig
+        real = figure._push
+        seen = []
+
+        def recording(panel_id, **options):
+            if not figure._batching:
+                seen.append(view._plot2d._state["has_axes"])
+            return real(panel_id, **options)
+
+        monkeypatch.setattr(figure, "_push", recording)
+        view.set_calibration(0.5, "nm")
+        assert seen == [False]

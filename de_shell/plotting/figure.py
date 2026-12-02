@@ -30,6 +30,8 @@ are enforced rather than documented-and-hoped:
 """
 from __future__ import annotations
 
+import dataclasses
+import functools
 import logging
 import warnings
 from collections.abc import Sequence
@@ -236,11 +238,11 @@ class FigureView:
         if not self.is_open:
             return False
         shape = tuple(int(n) for n in np.shape(frame)[:2])
-        if shape != self._shape:
+        reshaped = shape != self._shape
+        if reshaped:
             self._drop_measurements()
             self._shape = shape
-            if self._calibration is not None:
-                self.set_calibration(None)
+            self._calibration = None
         try:
             # Pin BEFORE set_data when the plot is already tiled (a figure
             # opened at a large shape tiles on its zeros placeholder), so the
@@ -254,6 +256,11 @@ class FigureView:
                 # Swapped mid-call: the push above quantised over the encoder's
                 # display-window fallback; re-encode once over the real band.
                 self._plot2d.update_tile_source()
+            if reshaped:
+                # AFTER set_data: anyplotlib keeps the old frame's axes across a
+                # new shape, so a click at column 400 of a 512-wide frame shown
+                # on a pane opened 128 wide would read 99.4.
+                self._apply_extent()
             # Kept so Auto can re-derive a range later. A live scene re-derives
             # per frame and never needs it, but a STILL figure — a calibration
             # image, a motion average — has no next frame to hand the job to,
@@ -448,9 +455,13 @@ class FigureView:
             @view.on_event("pointer_down")
             def clicked(event): ...
 
-        The handler receives an `Event` whose ``xdata``/``ydata`` are in DATA
-        space — image pixels for an ``imshow`` — which is what a caller
-        measuring in the image wants, not canvas pixels.
+        The handler receives an `Event` whose ``xdata``/``ydata`` are IMAGE
+        PIXELS (column, row; integer ``i`` the centre of pixel ``i``), whatever
+        the calibration — what a caller indexing the frame wants, not canvas
+        pixels and not nm. anyplotlib reports its data coordinates in the
+        calibrated axes that `set_calibration` gives it, so the handler is
+        handed a copy with the pixels put back, and the calibrated values in
+        ``calibrated_x``/``calibrated_y``.
 
         Handlers fire on the asyncio main thread (the stdin reader dispatches
         them), so a slow one blocks every other message: hand real work to a
@@ -459,10 +470,22 @@ class FigureView:
         Returns a no-op decorator when the figure is not open, so registration
         at construction time is safe.
         """
+        def _in_pixels(event, _fn=None):
+            pixel_x, pixel_y = getattr(event, "img_x", None), getattr(event, "img_y", None)
+            if pixel_x is None or pixel_y is None:
+                return _fn(event)
+            copy = dataclasses.replace(event, xdata=pixel_x, ydata=pixel_y)
+            copy.calibrated_x, copy.calibrated_y = event.xdata, event.ydata
+            try:
+                return _fn(copy)
+            finally:
+                event.stop_propagation = getattr(copy, "stop_propagation", False)
+
         def _register(fn):
             if self.is_open:
                 try:
-                    self._plot2d.add_event_handler(fn, *event_types)
+                    self._plot2d.add_event_handler(
+                        functools.partial(_in_pixels, _fn=fn), *event_types)
                 except Exception as e:
                     log.warning("could not register %s handler: %s", event_types, e)
             return fn
@@ -741,11 +764,14 @@ class FigureView:
             column_axis = (np.arange(width) - column_origin) * calibration.scale[1]
             units = calibration.unit
         try:
-            self._plot2d.set_extent(column_axis, row_axis, units=units)
-            # anyplotlib has no public switch for the gutters; this is the
-            # sanctioned touch point, as `set_tile_band` is for the band.
-            self._plot2d._state["has_axes"] = False
-            self._plot2d._push()
+            # One push: set_extent turns the gutters on, and the override below
+            # turns them off again; batched, no frame ever draws them.
+            with self._fig.batch():
+                self._plot2d.set_extent(column_axis, row_axis, units=units)
+                # anyplotlib has no public switch for the gutters; this is the
+                # sanctioned touch point, as `set_tile_band` is for the band.
+                self._plot2d._state["has_axes"] = False
+                self._plot2d._push()
         except Exception as e:
             log.debug("set_extent for %s failed: %s", calibration, e)
 

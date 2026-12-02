@@ -9,8 +9,8 @@ a display array plus its reciprocal-space scale out. No figure, no thread, no
 state.
 
 **Full and Reduced are DE-MC's two FFT views.** DE-Server transforms the whole
-frame, Hann-windowed (``CameraServer/DEFrameProcessor/GPUFrameProcessor.cu``
-5826–5897), and the display samples the spectrum about its centre
+frame (``CameraServer/DEFrameProcessor/GPUFrameProcessor.cu`` 5826–5897; how
+it windows it is below), and the display samples the spectrum about its centre
 (``Processor.cpp:1687`` forces ``displayCentered`` for an FFT;
 ``GPUFrameProcessor.cu:6467-6477``). DE-MC's Reduced FFT only doubles that
 display zoom (``DEServerGUI/Controls/ImageControl.xaml.cs:406-407``): it is the
@@ -31,7 +31,9 @@ most ``size`` across. A crop keeps the full Nyquist and every frequency in its
 true place — the spectrum is that of the centre of the frame, with a coarser
 step. Measured on a 4096² uint16 frame (numpy's single-threaded transform):
 Full without ``size`` 1.9 s, Full at ``size=512`` about 25 ms, Reduced at
-``size=512`` (a 1024² transform) about 100 ms. None of that belongs on the
+``size=512`` about 100 ms. Reduced transforms twice the side, so at the same
+``size`` it costs four times Full: budget for that when offering it on a live
+view. None of that belongs on the
 thread that paints, nor on every frame of a 400 fps live view: a caller runs it
 on a worker, latest frame wins, and drops the frames that arrived while it
 worked. It is a spectrum of the newest frame a few times a second, not one per
@@ -43,11 +45,29 @@ The method otherwise follows Ground Crew's display spectrum
 * **A centred crop of equal physical extent**, so Thon rings stay circular. It
   is square in length rather than in pixels, so non-square pixels also give an
   isotropic spectrum.
-* **The mean is removed, then a Hann window** (DE-Server's, in place of Ground
-  Crew's 2.5 % edge taper). The taper is all but a rectangle, whose transform
-  smears a strong reflection along its row and column across the whole
-  spectrum; Hann's side lobes fall off as the cube of the distance. Removing the
-  mean first keeps the zero frequency from being a spike.
+* **The mean is removed, then a Hann window.** Ground Crew used a 2.5 % edge
+  taper, which is all but a rectangle: its transform smears a strong
+  reflection along its row and column across the whole spectrum. Hann's side
+  lobes fall off as the cube of the distance. Removing the mean first keeps
+  the zero frequency, and the window's own transform around it, from being a
+  spike.
+
+**Where this differs from DE-Server, on purpose.** DE-Server pads a
+non-square frame to a square with zeros (``GPUFrameProcessor.cu:5853``,
+``GPUOutput.cu:1217-1223``), weights it with a cosine — the square root of a
+Hann window (``GPUOutput.cu:1225``) — and keeps the mean. Each choice is
+replaced for the same reason, a cleaner picture of the same frequencies:
+
+* the crop puts no edge in the frame, where zero padding puts a step from the
+  data to zero along two sides, and the step streaks the spectrum;
+* a cosine window falls to zero with a slope, so its side lobes fall off only
+  as the square of the distance, and a strong reflection's skirt still shows
+  across the spectrum; Hann's fall as the cube;
+* with the mean kept, the zero frequency is the brightest pixel by orders of
+  magnitude and its window lobe covers the lowest frequencies around it.
+
+The frequencies themselves, and so every calibration and ring, are the same
+either way: an N-point transform over pixels of size ``p`` (below).
 * **``log(1 + 5·|F| / edge mean)``**, normalised by the Nyquist edge so the
   picture does not change with the exposure.
 * **The display range is measured without the low frequencies.** The disc

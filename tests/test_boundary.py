@@ -33,6 +33,9 @@ SHELL_MODULES = [
     "de_shell.compute",
     "de_shell.session",
     "de_shell.remote_client",
+    "de_shell.plotting.calibration",
+    "de_shell.plotting.fft",
+    "de_shell.plotting.levels",
 ]
 
 #: Absent from sys.modules after the imports above.

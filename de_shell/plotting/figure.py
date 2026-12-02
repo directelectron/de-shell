@@ -44,7 +44,8 @@ from de_shell.ipc import emit
 from de_shell.plotting.colormaps import DEFAULT_COLORMAP
 # Re-exported: apps import the display range from here.
 from de_shell.plotting.levels import LEVEL_SAMPLE, robust_levels  # noqa: F401
-from de_shell.plotting.measure import Calibration, Measurement
+from de_shell.plotting.calibration import Calibration
+from de_shell.plotting.measure import Measurement
 
 log = logging.getLogger(__name__)
 
@@ -225,9 +226,21 @@ class FigureView:
         frames. Returns whether the paint landed, so a caller that must know
         (a live preview, a test) is not left inferring it from a counter that
         increments either way.
+
+        A frame of a different shape is a different picture — a source switch,
+        an image replaced by its spectrum — so the rulers and rings on the old
+        one are dropped and the calibration with them, rather than left reading
+        the new picture in the old one's pixels and units. The caller sets the
+        new calibration and measures again.
         """
         if not self.is_open:
             return False
+        shape = tuple(int(n) for n in np.shape(frame)[:2])
+        if shape != self._shape:
+            self._drop_measurements()
+            self._shape = shape
+            if self._calibration is not None:
+                self.set_calibration(None)
         try:
             # Pin BEFORE set_data when the plot is already tiled (a figure
             # opened at a large shape tiles on its zeros placeholder), so the
@@ -246,7 +259,6 @@ class FigureView:
             # image, a motion average — has no next frame to hand the job to,
             # so without this its Auto button has nothing to compute from.
             self._last_frame = frame
-            self._shape = tuple(int(n) for n in np.shape(frame)[:2])
             return True
         except Exception as e:
             log.debug("painting figure %s failed: %s", self.fig_id, e)
@@ -630,7 +642,26 @@ class FigureView:
 
     def remove_widget(self, widget) -> None:
         """Drop ONE overlay. Tolerates None and an already-removed widget, so a
-        caller swapping overlays does not have to track which it still holds."""
+        caller swapping overlays does not have to track which it still holds.
+
+        A measurement, or a measurement's widget, takes its label and its place
+        in `measurements` with it: there is one way to take a ruler off.
+        """
+        if widget is None:
+            return
+        measurement = next((m for m in self._measurements
+                            if widget is m or widget is m.widget), None)
+        if measurement is None and isinstance(widget, Measurement):
+            return              # already removed
+        if measurement is not None:
+            self._measurements.remove(measurement)
+            self._remove_overlay(measurement.label_group)
+            self._remove_overlay(measurement.widget)
+            measurement.label_group = None
+            return
+        self._remove_overlay(widget)
+
+    def _remove_overlay(self, widget) -> None:
         if widget is None or not self.is_open:
             return
         try:
@@ -639,8 +670,9 @@ class FigureView:
             log.debug("remove_widget failed: %s", e)
 
     def clear_widgets(self) -> None:
-        """Drop every overlay widget. Idempotent, never raises in teardown."""
-        self._measurements = []
+        """Drop every overlay widget, and every measurement with its label.
+        Idempotent, never raises in teardown."""
+        self._drop_measurements()
         if not self.is_open:
             return
         try:
@@ -649,6 +681,9 @@ class FigureView:
             log.debug("clear_widgets failed: %s", e)
 
     # ── Measuring ─────────────────────────────────────────────────────────────
+    #
+    # Main thread only, like every call that pushes to the figure — see the
+    # threading contract in ``de_shell.actions.lifecycle``.
 
     @property
     def shape(self) -> tuple[int, int] | None:
@@ -663,65 +698,99 @@ class FigureView:
     def measurements(self) -> tuple[Measurement, ...]:
         return tuple(self._measurements)
 
-    def set_calibration(self, scale=None, unit: str | None = "nm") -> Calibration | None:
+    def set_calibration(self, scale=None, unit: str | None = None, *,
+                        origin: tuple[float, float] | None = None) -> Calibration | None:
         """Say what one pixel of the image on screen measures, and relabel.
 
         *scale* is one number, or ``(along rows, along columns)`` for
-        non-square pixels, in *unit*: ``"nm"`` for an image, a spectrum's
-        ``Spectrum.scale`` and ``Spectrum.unit`` for its FFT, ``"mrad"`` for a
-        diffraction pattern. ``None`` — or a zero, negative or non-finite
-        scale, or no unit — is no calibration, and every measurement reads in
-        pixels. Returns the calibration that took effect.
+        non-square pixels, in *unit*: ``(pixel size, "nm")`` for an image,
+        ``(spectrum.scale, spectrum.unit, origin=spectrum.center)`` for its
+        FFT, ``(step, "mrad")`` for a diffraction pattern. *origin* is the
+        ``(row, column)`` of the coordinate's zero; on a spectrum it is what
+        lets a ring centred there read its spacing. No unit, or a zero,
+        negative or non-finite scale, is no calibration, and every measurement
+        reads in pixels: the unit is never guessed. Returns the calibration
+        that took effect.
+
+        The same calibration drives anyplotlib's own: the axes, the hover
+        readout and the scale bar read in it, so the ruler and the scale bar
+        can never disagree. The tick gutters anyplotlib would reserve for
+        calibrated axes are left off, so a calibration arriving does not
+        shrink the image under the user.
 
         The figure keeps it rather than each measurement, because a pane that
-        switches source (an image, then its FFT) changes what every ruler and
-        ring on it reads, and they must all change together.
+        switches source changes what every ruler and ring on it reads, and they
+        must all change together.
         """
-        self._calibration = Calibration.of(scale, unit)
+        self._calibration = Calibration.of(scale, unit, origin)
+        self._apply_extent()
         for measurement in self._measurements:
             measurement.relabel()
         return self._calibration
 
-    def measure_line(self, *, x1: float | None = None, y1: float | None = None,
-                     x2: float | None = None, y2: float | None = None,
+    def _apply_extent(self) -> None:
+        if not self.is_open or self._shape is None:
+            return
+        height, width = self._shape
+        calibration = self._calibration
+        if calibration is None:
+            row_axis, column_axis, units = np.arange(height), np.arange(width), "px"
+        else:
+            row_origin, column_origin = calibration.origin or (0.0, 0.0)
+            row_axis = (np.arange(height) - row_origin) * calibration.scale[0]
+            column_axis = (np.arange(width) - column_origin) * calibration.scale[1]
+            units = calibration.unit
+        try:
+            self._plot2d.set_extent(column_axis, row_axis, units=units)
+            # anyplotlib has no public switch for the gutters; this is the
+            # sanctioned touch point, as `set_tile_band` is for the band.
+            self._plot2d._state["has_axes"] = False
+            self._plot2d._push()
+        except Exception as e:
+            log.debug("set_extent for %s failed: %s", calibration, e)
+
+    def measure_line(self, *, start: tuple[float, float] | None = None,
+                     end: tuple[float, float] | None = None,
                      color: str = "#f9e2af", on_change=None) -> Measurement | None:
         """A ruler: a line widget labelled with its length. Returns it, or None.
 
-        Endpoints are image coordinates; left out, the ruler spans the middle
-        half of the image at its middle row. The label reads in the figure's
-        calibration (see `set_calibration`) and follows the line when a drag
-        settles. `on_change(measurement)` hears each settled drag.
+        *start* and *end* are ``(row, column)`` image coordinates; left out, the
+        ruler spans the middle half of the image at its middle row. The label
+        reads in the figure's calibration (see `set_calibration`) and follows
+        the line when a drag settles. `on_change(measurement)` hears each
+        settled drag.
         """
         if not self.is_open:
             return None
         height, width = self._shape
-        widget = self.add_line_widget(
-            x1=(width - 1) * 0.25 if x1 is None else x1,
-            y1=(height - 1) / 2 if y1 is None else y1,
-            x2=(width - 1) * 0.75 if x2 is None else x2,
-            y2=(height - 1) / 2 if y2 is None else y2,
-            color=color)
+        start = start if start is not None else ((height - 1) / 2, (width - 1) * 0.25)
+        end = end if end is not None else ((height - 1) / 2, (width - 1) * 0.75)
+        widget = self.add_line_widget(x1=start[1], y1=start[0], x2=end[1], y2=end[0],
+                                      color=color)
         return self._measure("line", widget, on_change)
 
-    def measure_ring(self, *, cx: float | None = None, cy: float | None = None,
-                     r: float | None = None, lock_center: bool = True,
+    def measure_ring(self, *, center: tuple[float, float] | None = None,
+                     radius: float | None = None, lock_center: bool = True,
                      color: str = "#89b4fa", on_change=None) -> Measurement | None:
         """A ring: a circle widget labelled with its radius. Returns it, or None.
 
-        Made for a power spectrum: the centre defaults to the image's centre
-        pixel, which is where ``de_shell.plotting.fft.spectrum`` puts zero
-        frequency (pass ``Spectrum.center`` to be explicit), and it is locked
-        there, so only the radius drags. Under a reciprocal calibration the
-        label gives the frequency and the spacing ``d = 1/r`` it belongs to.
+        *center* is ``(row, column)`` — the order of ``Spectrum.center``, so a
+        spectrum's centre is passed as it is. Left out, it is the calibration's
+        origin, else the image's centre pixel (where ``fft.spectrum`` puts zero
+        frequency). It is locked by default, so only the radius drags. A ring
+        on the calibration's origin under a reciprocal unit reads the frequency
+        and the spacing ``d = 1/r``; anywhere else it reads its radius only.
         `on_change(measurement)` hears each settled drag.
         """
         if not self.is_open:
             return None
         height, width = self._shape
+        if center is None:
+            origin = self._calibration.origin if self._calibration is not None else None
+            center = origin if origin is not None else (height // 2, width // 2)
         widget = self.add_circle_widget(
-            cx=width // 2 if cx is None else cx,
-            cy=height // 2 if cy is None else cy,
-            r=min(height, width) / 4 if r is None else r,
+            cx=center[1], cy=center[0],
+            r=min(height, width) / 4 if radius is None else radius,
             color=color, lock_center=lock_center)
         return self._measure("ring", widget, on_change)
 
@@ -737,9 +806,9 @@ class FigureView:
         measurement.relabel()
         return measurement
 
-    def _forget_measurement(self, measurement: Measurement) -> None:
-        if measurement in self._measurements:
-            self._measurements.remove(measurement)
+    def _drop_measurements(self) -> None:
+        for measurement in list(self._measurements):
+            self.remove_widget(measurement)
 
     def set_colormap(self, name: str) -> None:
         self._colormap = name

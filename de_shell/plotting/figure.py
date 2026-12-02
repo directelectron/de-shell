@@ -30,6 +30,8 @@ are enforced rather than documented-and-hoped:
 """
 from __future__ import annotations
 
+import dataclasses
+import functools
 import logging
 import warnings
 from collections.abc import Sequence
@@ -44,6 +46,8 @@ from de_shell.ipc import emit
 from de_shell.plotting.colormaps import DEFAULT_COLORMAP
 # Re-exported: apps import the display range from here.
 from de_shell.plotting.levels import LEVEL_SAMPLE, robust_levels  # noqa: F401
+from de_shell.plotting.calibration import Calibration
+from de_shell.plotting.measure import Measurement
 
 log = logging.getLogger(__name__)
 
@@ -150,6 +154,11 @@ class FigureView:
         #: The last frame `show` painted, for `auto_clim`. One reference, not a
         #: copy; None while tiled, since `show` is not on that path.
         self._last_frame = None
+        #: (rows, columns) of the image on screen, for placing labels inside it.
+        self._shape: tuple[int, int] | None = None
+        #: What one pixel measures; None reads in pixels. See `set_calibration`.
+        self._calibration: Calibration | None = None
+        self._measurements: list[Measurement] = []
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -170,6 +179,7 @@ class FigureView:
         if self._fig is not None:
             return self.fig_id
         h, w = int(shape[0]), int(shape[1])
+        self._shape = (h, w)
         self._fig, axes_obj = apl.subplots(1, 1)
         self._axes = axes_obj[0][0] if isinstance(axes_obj, list) else axes_obj
         self._plot2d = self._axes.imshow(
@@ -204,6 +214,7 @@ class FigureView:
         self._axes = None
         self._fig = None
         self._last_frame = None      # a closed figure must not pin a 4096² frame
+        self._measurements = []
 
     # ── Painting ──────────────────────────────────────────────────────────────
 
@@ -217,9 +228,21 @@ class FigureView:
         frames. Returns whether the paint landed, so a caller that must know
         (a live preview, a test) is not left inferring it from a counter that
         increments either way.
+
+        A frame of a different shape is a different picture — a source switch,
+        an image replaced by its spectrum — so the rulers and rings on the old
+        one are dropped and the calibration with them, rather than left reading
+        the new picture in the old one's pixels and units. The caller sets the
+        new calibration and measures again.
         """
         if not self.is_open:
             return False
+        shape = tuple(int(n) for n in np.shape(frame)[:2])
+        reshaped = shape != self._shape
+        if reshaped:
+            self._drop_measurements()
+            self._shape = shape
+            self._calibration = None
         try:
             # Pin BEFORE set_data when the plot is already tiled (a figure
             # opened at a large shape tiles on its zeros placeholder), so the
@@ -233,6 +256,11 @@ class FigureView:
                 # Swapped mid-call: the push above quantised over the encoder's
                 # display-window fallback; re-encode once over the real band.
                 self._plot2d.update_tile_source()
+            if reshaped:
+                # AFTER set_data: anyplotlib keeps the old frame's axes across a
+                # new shape, so a click at column 400 of a 512-wide frame shown
+                # on a pane opened 128 wide would read 99.4.
+                self._apply_extent()
             # Kept so Auto can re-derive a range later. A live scene re-derives
             # per frame and never needs it, but a STILL figure — a calibration
             # image, a motion average — has no next frame to hand the job to,
@@ -427,9 +455,13 @@ class FigureView:
             @view.on_event("pointer_down")
             def clicked(event): ...
 
-        The handler receives an `Event` whose ``xdata``/``ydata`` are in DATA
-        space — image pixels for an ``imshow`` — which is what a caller
-        measuring in the image wants, not canvas pixels.
+        The handler receives an `Event` whose ``xdata``/``ydata`` are IMAGE
+        PIXELS (column, row; integer ``i`` the centre of pixel ``i``), whatever
+        the calibration — what a caller indexing the frame wants, not canvas
+        pixels and not nm. anyplotlib reports its data coordinates in the
+        calibrated axes that `set_calibration` gives it, so the handler is
+        handed a copy with the pixels put back, and the calibrated values in
+        ``calibrated_x``/``calibrated_y``.
 
         Handlers fire on the asyncio main thread (the stdin reader dispatches
         them), so a slow one blocks every other message: hand real work to a
@@ -438,10 +470,22 @@ class FigureView:
         Returns a no-op decorator when the figure is not open, so registration
         at construction time is safe.
         """
+        def _in_pixels(event, _fn=None):
+            pixel_x, pixel_y = getattr(event, "img_x", None), getattr(event, "img_y", None)
+            if pixel_x is None or pixel_y is None:
+                return _fn(event)
+            copy = dataclasses.replace(event, xdata=pixel_x, ydata=pixel_y)
+            copy.calibrated_x, copy.calibrated_y = event.xdata, event.ydata
+            try:
+                return _fn(copy)
+            finally:
+                event.stop_propagation = getattr(copy, "stop_propagation", False)
+
         def _register(fn):
             if self.is_open:
                 try:
-                    self._plot2d.add_event_handler(fn, *event_types)
+                    self._plot2d.add_event_handler(
+                        functools.partial(_in_pixels, _fn=fn), *event_types)
                 except Exception as e:
                     log.warning("could not register %s handler: %s", event_types, e)
             return fn
@@ -577,11 +621,14 @@ class FigureView:
 
     def add_texts(self, offsets, texts, *, name: str | None = None,
                   color: str | Sequence[str] = "#ffffff", fontsize: int = 12,
-                  fontweight: str = "normal", outline_color: str | None = None):
-        """Text labels at image-pixel positions (top-left anchors). Returns the
-        group, or None. The same `name` again replaces it in place;
+                  fontweight: str = "normal", outline_color: str | None = None,
+                  horizontalalignment: str = "left",
+                  verticalalignment: str = "top"):
+        """Text labels at image-pixel positions (top-left anchors by default).
+        Returns the group, or None. The same `name` again replaces it in place;
         `remove_widget` drops it. `color` is one colour or one per text.
-        `outline_color` draws a legibility halo.
+        `outline_color` draws a legibility halo. The alignments say which side
+        of its anchor a text extends from, as anyplotlib's do.
         """
         if not self.is_open:
             return None
@@ -589,7 +636,9 @@ class FigureView:
             return self._plot2d.add_texts(
                 offsets, [str(t) for t in texts], name=name, color=color,
                 fontsize=fontsize, fontweight=fontweight,
-                outline_color=outline_color)
+                outline_color=outline_color,
+                horizontalalignment=horizontalalignment,
+                verticalalignment=verticalalignment)
         except Exception as e:
             log.warning("could not add texts: %s", e)
             return None
@@ -616,7 +665,26 @@ class FigureView:
 
     def remove_widget(self, widget) -> None:
         """Drop ONE overlay. Tolerates None and an already-removed widget, so a
-        caller swapping overlays does not have to track which it still holds."""
+        caller swapping overlays does not have to track which it still holds.
+
+        A measurement, or a measurement's widget, takes its label and its place
+        in `measurements` with it: there is one way to take a ruler off.
+        """
+        if widget is None:
+            return
+        measurement = next((m for m in self._measurements
+                            if widget is m or widget is m.widget), None)
+        if measurement is None and isinstance(widget, Measurement):
+            return              # already removed
+        if measurement is not None:
+            self._measurements.remove(measurement)
+            self._remove_overlay(measurement.label_group)
+            self._remove_overlay(measurement.widget)
+            measurement.label_group = None
+            return
+        self._remove_overlay(widget)
+
+    def _remove_overlay(self, widget) -> None:
         if widget is None or not self.is_open:
             return
         try:
@@ -625,13 +693,148 @@ class FigureView:
             log.debug("remove_widget failed: %s", e)
 
     def clear_widgets(self) -> None:
-        """Drop every overlay widget. Idempotent, never raises in teardown."""
+        """Drop every overlay widget, and every measurement with its label.
+        Idempotent, never raises in teardown."""
+        self._drop_measurements()
         if not self.is_open:
             return
         try:
             self._plot2d.clear_widgets()
         except Exception as e:
             log.debug("clear_widgets failed: %s", e)
+
+    # ── Measuring ─────────────────────────────────────────────────────────────
+    #
+    # Main thread only, like every call that pushes to the figure — see the
+    # threading contract in ``de_shell.actions.lifecycle``.
+
+    @property
+    def shape(self) -> tuple[int, int] | None:
+        """(rows, columns) of the image on screen, or None before `open`."""
+        return self._shape
+
+    @property
+    def calibration(self) -> Calibration | None:
+        return self._calibration
+
+    @property
+    def measurements(self) -> tuple[Measurement, ...]:
+        return tuple(self._measurements)
+
+    def set_calibration(self, scale=None, unit: str | None = None, *,
+                        origin: tuple[float, float] | None = None) -> Calibration | None:
+        """Say what one pixel of the image on screen measures, and relabel.
+
+        *scale* is one number, or ``(along rows, along columns)`` for
+        non-square pixels, in *unit*: ``(pixel size, "nm")`` for an image,
+        ``(spectrum.scale, spectrum.unit, origin=spectrum.center)`` for its
+        FFT, ``(step, "mrad")`` for a diffraction pattern. *origin* is the
+        ``(row, column)`` of the coordinate's zero; on a spectrum it is what
+        lets a ring centred there read its spacing. No unit, or a zero,
+        negative or non-finite scale, is no calibration, and every measurement
+        reads in pixels: the unit is never guessed. Returns the calibration
+        that took effect.
+
+        The same calibration drives anyplotlib's own: the axes, the hover
+        readout and the scale bar read in it, so the ruler and the scale bar
+        can never disagree. The tick gutters anyplotlib would reserve for
+        calibrated axes are left off, so a calibration arriving does not
+        shrink the image under the user.
+
+        The figure keeps it rather than each measurement, because a pane that
+        switches source changes what every ruler and ring on it reads, and they
+        must all change together.
+        """
+        self._calibration = Calibration.of(scale, unit, origin)
+        self._apply_extent()
+        for measurement in self._measurements:
+            measurement.relabel()
+        return self._calibration
+
+    def _apply_extent(self) -> None:
+        if not self.is_open or self._shape is None:
+            return
+        height, width = self._shape
+        calibration = self._calibration
+        if calibration is None:
+            row_axis, column_axis, units = np.arange(height), np.arange(width), "px"
+        else:
+            row_origin, column_origin = calibration.origin or (0.0, 0.0)
+            row_axis = (np.arange(height) - row_origin) * calibration.scale[0]
+            column_axis = (np.arange(width) - column_origin) * calibration.scale[1]
+            units = calibration.unit
+        try:
+            # One push: set_extent turns the gutters on, and the override below
+            # turns them off again; batched, no frame ever draws them.
+            with self._fig.batch():
+                self._plot2d.set_extent(column_axis, row_axis, units=units)
+                # anyplotlib has no public switch for the gutters; this is the
+                # sanctioned touch point, as `set_tile_band` is for the band.
+                self._plot2d._state["has_axes"] = False
+                self._plot2d._push()
+        except Exception as e:
+            log.debug("set_extent for %s failed: %s", calibration, e)
+
+    def measure_line(self, *, start: tuple[float, float] | None = None,
+                     end: tuple[float, float] | None = None,
+                     color: str = "#f9e2af", on_change=None) -> Measurement | None:
+        """A ruler: a line widget labelled with its length. Returns it, or None.
+
+        *start* and *end* are ``(row, column)`` image coordinates; left out, the
+        ruler spans the middle half of the image at its middle row. The label
+        reads in the figure's calibration (see `set_calibration`) and follows
+        the line when a drag settles. `on_change(measurement)` hears each
+        settled drag.
+        """
+        if not self.is_open:
+            return None
+        height, width = self._shape
+        start = start if start is not None else ((height - 1) / 2, (width - 1) * 0.25)
+        end = end if end is not None else ((height - 1) / 2, (width - 1) * 0.75)
+        widget = self.add_line_widget(x1=start[1], y1=start[0], x2=end[1], y2=end[0],
+                                      color=color)
+        return self._measure("line", widget, on_change)
+
+    def measure_ring(self, *, center: tuple[float, float] | None = None,
+                     radius: float | None = None, lock_center: bool = True,
+                     color: str = "#89b4fa", on_change=None) -> Measurement | None:
+        """A ring: a circle widget labelled with its radius. Returns it, or None.
+
+        *center* is ``(row, column)`` — the order of ``Spectrum.center``, so a
+        spectrum's centre is passed as it is. Left out, it is the calibration's
+        origin, else the image's centre pixel (where ``fft.spectrum`` puts zero
+        frequency). It is locked by default, so only the radius drags. A ring
+        on the calibration's origin under a reciprocal unit reads the frequency
+        and the spacing ``d = 1/r``; anywhere else it reads its radius only.
+        `on_change(measurement)` hears each settled drag.
+        """
+        if not self.is_open:
+            return None
+        height, width = self._shape
+        if center is None:
+            origin = self._calibration.origin if self._calibration is not None else None
+            center = origin if origin is not None else (height // 2, width // 2)
+        widget = self.add_circle_widget(
+            cx=center[1], cy=center[0],
+            r=min(height, width) / 4 if radius is None else radius,
+            color=color, lock_center=lock_center)
+        return self._measure("ring", widget, on_change)
+
+    def _measure(self, kind: str, widget, on_change) -> Measurement | None:
+        if widget is None:
+            return None
+        measurement = Measurement(kind, self, widget, on_change)
+        try:
+            widget.add_event_handler(lambda _event: measurement._settled(), "pointer_up")
+        except Exception as e:
+            log.warning("could not observe the %s measurement: %s", kind, e)
+        self._measurements.append(measurement)
+        measurement.relabel()
+        return measurement
+
+    def _drop_measurements(self) -> None:
+        for measurement in list(self._measurements):
+            self.remove_widget(measurement)
 
     def set_colormap(self, name: str) -> None:
         self._colormap = name

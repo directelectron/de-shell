@@ -33,6 +33,7 @@ SHELL_MODULES = [
     "de_shell.compute",
     "de_shell.session",
     "de_shell.remote_client",
+    "de_shell.plotting.fft",
 ]
 
 #: Absent from sys.modules after the imports above.

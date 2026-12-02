@@ -1,0 +1,1 @@
+Apps gained a ruler and a ring on any figure: ``FigureView.measure_line`` and ``measure_ring`` label their length or radius in the units ``FigureView.set_calibration`` gives (nm, µm, nm⁻¹ with the spacing ``d``, mrad), in px when the image has no calibration, and measure non-square pixels along each axis; ``FigureView.add_texts`` also takes the text alignments.

@@ -44,6 +44,7 @@ from de_shell.ipc import emit
 from de_shell.plotting.colormaps import DEFAULT_COLORMAP
 # Re-exported: apps import the display range from here.
 from de_shell.plotting.levels import LEVEL_SAMPLE, robust_levels  # noqa: F401
+from de_shell.plotting.measure import Calibration, Measurement
 
 log = logging.getLogger(__name__)
 
@@ -150,6 +151,11 @@ class FigureView:
         #: The last frame `show` painted, for `auto_clim`. One reference, not a
         #: copy; None while tiled, since `show` is not on that path.
         self._last_frame = None
+        #: (rows, columns) of the image on screen, for placing labels inside it.
+        self._shape: tuple[int, int] | None = None
+        #: What one pixel measures; None reads in pixels. See `set_calibration`.
+        self._calibration: Calibration | None = None
+        self._measurements: list[Measurement] = []
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -170,6 +176,7 @@ class FigureView:
         if self._fig is not None:
             return self.fig_id
         h, w = int(shape[0]), int(shape[1])
+        self._shape = (h, w)
         self._fig, axes_obj = apl.subplots(1, 1)
         self._axes = axes_obj[0][0] if isinstance(axes_obj, list) else axes_obj
         self._plot2d = self._axes.imshow(
@@ -204,6 +211,7 @@ class FigureView:
         self._axes = None
         self._fig = None
         self._last_frame = None      # a closed figure must not pin a 4096² frame
+        self._measurements = []
 
     # ── Painting ──────────────────────────────────────────────────────────────
 
@@ -238,6 +246,7 @@ class FigureView:
             # image, a motion average — has no next frame to hand the job to,
             # so without this its Auto button has nothing to compute from.
             self._last_frame = frame
+            self._shape = tuple(int(n) for n in np.shape(frame)[:2])
             return True
         except Exception as e:
             log.debug("painting figure %s failed: %s", self.fig_id, e)
@@ -577,11 +586,14 @@ class FigureView:
 
     def add_texts(self, offsets, texts, *, name: str | None = None,
                   color: str | Sequence[str] = "#ffffff", fontsize: int = 12,
-                  fontweight: str = "normal", outline_color: str | None = None):
-        """Text labels at image-pixel positions (top-left anchors). Returns the
-        group, or None. The same `name` again replaces it in place;
+                  fontweight: str = "normal", outline_color: str | None = None,
+                  horizontalalignment: str = "left",
+                  verticalalignment: str = "top"):
+        """Text labels at image-pixel positions (top-left anchors by default).
+        Returns the group, or None. The same `name` again replaces it in place;
         `remove_widget` drops it. `color` is one colour or one per text.
-        `outline_color` draws a legibility halo.
+        `outline_color` draws a legibility halo. The alignments say which side
+        of its anchor a text extends from, as anyplotlib's do.
         """
         if not self.is_open:
             return None
@@ -589,7 +601,9 @@ class FigureView:
             return self._plot2d.add_texts(
                 offsets, [str(t) for t in texts], name=name, color=color,
                 fontsize=fontsize, fontweight=fontweight,
-                outline_color=outline_color)
+                outline_color=outline_color,
+                horizontalalignment=horizontalalignment,
+                verticalalignment=verticalalignment)
         except Exception as e:
             log.warning("could not add texts: %s", e)
             return None
@@ -626,12 +640,106 @@ class FigureView:
 
     def clear_widgets(self) -> None:
         """Drop every overlay widget. Idempotent, never raises in teardown."""
+        self._measurements = []
         if not self.is_open:
             return
         try:
             self._plot2d.clear_widgets()
         except Exception as e:
             log.debug("clear_widgets failed: %s", e)
+
+    # ── Measuring ─────────────────────────────────────────────────────────────
+
+    @property
+    def shape(self) -> tuple[int, int] | None:
+        """(rows, columns) of the image on screen, or None before `open`."""
+        return self._shape
+
+    @property
+    def calibration(self) -> Calibration | None:
+        return self._calibration
+
+    @property
+    def measurements(self) -> tuple[Measurement, ...]:
+        return tuple(self._measurements)
+
+    def set_calibration(self, scale=None, unit: str | None = "nm") -> Calibration | None:
+        """Say what one pixel of the image on screen measures, and relabel.
+
+        *scale* is one number, or ``(along rows, along columns)`` for
+        non-square pixels, in *unit*: ``"nm"`` for an image, a spectrum's
+        ``Spectrum.scale`` and ``Spectrum.unit`` for its FFT, ``"mrad"`` for a
+        diffraction pattern. ``None`` — or a zero, negative or non-finite
+        scale, or no unit — is no calibration, and every measurement reads in
+        pixels. Returns the calibration that took effect.
+
+        The figure keeps it rather than each measurement, because a pane that
+        switches source (an image, then its FFT) changes what every ruler and
+        ring on it reads, and they must all change together.
+        """
+        self._calibration = Calibration.of(scale, unit)
+        for measurement in self._measurements:
+            measurement.relabel()
+        return self._calibration
+
+    def measure_line(self, *, x1: float | None = None, y1: float | None = None,
+                     x2: float | None = None, y2: float | None = None,
+                     color: str = "#f9e2af", on_change=None) -> Measurement | None:
+        """A ruler: a line widget labelled with its length. Returns it, or None.
+
+        Endpoints are image coordinates; left out, the ruler spans the middle
+        half of the image at its middle row. The label reads in the figure's
+        calibration (see `set_calibration`) and follows the line when a drag
+        settles. `on_change(measurement)` hears each settled drag.
+        """
+        if not self.is_open:
+            return None
+        height, width = self._shape
+        widget = self.add_line_widget(
+            x1=(width - 1) * 0.25 if x1 is None else x1,
+            y1=(height - 1) / 2 if y1 is None else y1,
+            x2=(width - 1) * 0.75 if x2 is None else x2,
+            y2=(height - 1) / 2 if y2 is None else y2,
+            color=color)
+        return self._measure("line", widget, on_change)
+
+    def measure_ring(self, *, cx: float | None = None, cy: float | None = None,
+                     r: float | None = None, lock_center: bool = True,
+                     color: str = "#89b4fa", on_change=None) -> Measurement | None:
+        """A ring: a circle widget labelled with its radius. Returns it, or None.
+
+        Made for a power spectrum: the centre defaults to the image's centre
+        pixel, which is where ``de_shell.plotting.fft.spectrum`` puts zero
+        frequency (pass ``Spectrum.center`` to be explicit), and it is locked
+        there, so only the radius drags. Under a reciprocal calibration the
+        label gives the frequency and the spacing ``d = 1/r`` it belongs to.
+        `on_change(measurement)` hears each settled drag.
+        """
+        if not self.is_open:
+            return None
+        height, width = self._shape
+        widget = self.add_circle_widget(
+            cx=width // 2 if cx is None else cx,
+            cy=height // 2 if cy is None else cy,
+            r=min(height, width) / 4 if r is None else r,
+            color=color, lock_center=lock_center)
+        return self._measure("ring", widget, on_change)
+
+    def _measure(self, kind: str, widget, on_change) -> Measurement | None:
+        if widget is None:
+            return None
+        measurement = Measurement(kind, self, widget, on_change)
+        try:
+            widget.add_event_handler(lambda _event: measurement._settled(), "pointer_up")
+        except Exception as e:
+            log.warning("could not observe the %s measurement: %s", kind, e)
+        self._measurements.append(measurement)
+        measurement.relabel()
+        return measurement
+
+    def _forget_measurement(self, measurement: Measurement) -> None:
+        if measurement in self._measurements:
+            self._measurements.remove(measurement)
 
     def set_colormap(self, name: str) -> None:
         self._colormap = name

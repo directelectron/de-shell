@@ -12,6 +12,16 @@ change to the sidecar protocol bumps the minor.
 
 .. towncrier release notes start
 
+0.5.2 (2026-12-17)
+==================
+
+New Features
+------------
+
+- Apps gained a ruler and a ring on any figure: ``FigureView.measure_line(start=, end=)`` and ``measure_ring(center=, radius=)``, both in ``(row, column)``, label their length or radius in the units ``FigureView.set_calibration`` gives (nm, µm, mrad, or a spectrum's nm⁻¹ with the spacing ``d`` for a ring on its ``origin``), in px with no calibration or no unit, and measure non-square pixels along each axis. The calibration also drives anyplotlib's scale bar and readout; a frame of a new shape drops the measurements and the calibration, ``remove_widget`` takes a measurement and its label together, and ``add_texts`` takes the text alignments.
+- Apps gained one shared power spectrum, ``de_shell.plotting.fft.spectrum``: a Hann-windowed log-magnitude spectrum, Full or DE-MC's Reduced (the inner half of the frequencies), optionally cut to a centred region so it costs no more than the pane shows, returned with its reciprocal-space scale (the reciprocal of the given unit, or ``px⁻¹`` without one) and a display range the low frequencies do not set. ``robust_levels`` moved to ``de_shell.plotting.levels``; ``de_shell.plotting.figure`` still exports it.
+
+
 0.5.1 (2026-11-20)
 ==================
 

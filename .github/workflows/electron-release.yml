@@ -313,7 +313,8 @@ jobs:
           url="https://github.com/git-for-windows/git/releases/download/${MINGIT_TAG}/MinGit-${MINGIT_VER}-64-bit.zip"
           echo "Downloading $url"
           curl -fsSL -o mingit.zip "$url"
-          unzip -q mingit.zip -d "$dest"
+          # windows-latest has no unzip; 7-Zip is on every Windows runner.
+          7z x -y -bso0 "-o$dest" mingit.zip
           test -f "$dest/cmd/git.exe" || test -f "$dest/bin/git.exe"
           "$dest/cmd/git.exe" --version || "$dest/bin/git.exe" --version
 
